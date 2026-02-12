@@ -1,0 +1,123 @@
+version: 2.1
+
+executors:
+  java-docker:
+    docker:
+      - image: cimg/openjdk:25.0
+    working_directory: ~/project
+  machine-executor:
+    machine:
+      image: ubuntu-2404:current
+    working_directory: ~/project
+
+jobs:
+  build:
+    executor: java-docker
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - maven-{{ checksum "pom.xml" }}
+            - maven-
+      - run:
+          name: Build project
+          command: ./mvnw clean compile -DskipTests
+      - save_cache:
+          key: maven-{{ checksum "pom.xml" }}
+          paths:
+            - ~/.m2/repository
+      - persist_to_workspace:
+          root: ~/project
+          paths:
+            - .
+
+  test:
+    executor: machine-executor
+    steps:
+      - attach_workspace:
+          at: ~/project
+      - run:
+          name: Install JDK 25
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y wget
+            wget -q https://download.java.net/java/GA/jdk25/ea/binaries/openjdk-25_linux-x64_bin.tar.gz -O /tmp/jdk25.tar.gz
+            sudo mkdir -p /usr/lib/jvm
+            sudo tar -xzf /tmp/jdk25.tar.gz -C /usr/lib/jvm/
+            export JAVA_HOME=$(ls -d /usr/lib/jvm/jdk-25*)
+            echo "export JAVA_HOME=$JAVA_HOME" >> $BASH_ENV
+            echo "export PATH=$JAVA_HOME/bin:\$PATH" >> $BASH_ENV
+      - run:
+          name: Run tests with Testcontainers
+          command: ./mvnw verify
+          no_output_timeout: 10m
+
+  deploy-test:
+    executor: machine-executor
+    steps:
+      - attach_workspace:
+          at: ~/project
+      - run:
+          name: Install JDK 25
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y wget
+            wget -q https://download.java.net/java/GA/jdk25/ea/binaries/openjdk-25_linux-x64_bin.tar.gz -O /tmp/jdk25.tar.gz
+            sudo mkdir -p /usr/lib/jvm
+            sudo tar -xzf /tmp/jdk25.tar.gz -C /usr/lib/jvm/
+            export JAVA_HOME=$(ls -d /usr/lib/jvm/jdk-25*)
+            echo "export JAVA_HOME=$JAVA_HOME" >> $BASH_ENV
+            echo "export PATH=$JAVA_HOME/bin:\$PATH" >> $BASH_ENV
+      - run:
+          name: Install Kind
+          command: |
+            curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.25.0/kind-linux-amd64
+            chmod +x ./kind
+            sudo mv ./kind /usr/local/bin/kind
+      - run:
+          name: Install kubectl
+          command: |
+            curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+            chmod +x kubectl
+            sudo mv kubectl /usr/local/bin/kubectl
+      - run:
+          name: Install Skaffold
+          command: |
+            curl -Lo skaffold https://storage.googleapis.com/skaffold/releases/latest/skaffold-linux-amd64
+            chmod +x skaffold
+            sudo mv skaffold /usr/local/bin/skaffold
+      - run:
+          name: Create Kind cluster
+          command: |
+            kind create cluster --name ci-test --wait 120s
+            kubectl cluster-info --context kind-ci-test
+      - run:
+          name: Deploy with Skaffold
+          command: skaffold run --default-repo=""
+          no_output_timeout: 10m
+      - run:
+          name: Wait for deployment
+          command: |
+            kubectl rollout status deployment/postgres --timeout=120s
+            kubectl rollout status deployment/sample-spring-boot-web-with-db --timeout=180s
+      - run:
+          name: Verify deployment
+          command: |
+            kubectl get pods
+            kubectl get services
+            echo "Deployment verified successfully"
+      - run:
+          name: Cleanup
+          command: kind delete cluster --name ci-test
+          when: always
+
+workflows:
+  build-test-deploy:
+    jobs:
+      - build
+      - test:
+          requires:
+            - build
+      - deploy-test:
+          requires:
+            - test
